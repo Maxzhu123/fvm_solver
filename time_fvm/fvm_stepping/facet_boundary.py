@@ -477,9 +477,9 @@ class BC:
         dchi_1 = g1 * dchi_1
         dchi_2 = g2 * dchi_2
 
-        # 4.1) Tangential velocity interpolation
+        # g1 weights the incoming characteristic, supplied by the freestream.
         g1 = g1.unsqueeze(1)
-        v_t_b = g1 * v_t_int + (1.0 - g1) * self.v_t_inf
+        v_t_b = v_t_int + g1 * (self.v_t_inf - v_t_int)
 
         # 5) Reconstruct dW = R @ dChi
         c2 = c_int * c_int
