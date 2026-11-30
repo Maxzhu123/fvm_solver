@@ -1,5 +1,6 @@
 import numpy as np
 from dataclasses import dataclass
+from shapely.geometry import Point, Polygon as ShapelyPolygon
 
 @dataclass
 class MeshFacet:
@@ -96,6 +97,129 @@ class Ellipse(MeshFacet):
             self.hole = [center]
         else:
             self.hole = False
+
+
+class Polygon(MeshFacet):
+    def __init__(self, n_sides: int, lims, hole: bool = True, dist_req: bool = True, name = None,
+                 *, rounding=0.25, lengthscale=None):
+        """
+        Generate points and segments for a polygon obstacle with random vertex radii.
+        :param n_sides: Number of sides (at least 3).
+        :param lims: Lower and upper (x, y) bounds of the surrounding domain.
+        :param hole: Remove the polygon interior from the surrounding mesh by default.
+        :param rounding: Fraction of the shorter adjacent side to trim at each corner (0 <= rounding < 0.5).
+        :param lengthscale: Target maximum segment length along the rounded corners.
+        """
+        if not isinstance(n_sides, (int, np.integer)) or n_sides < 3:
+            raise ValueError("n_sides must be an integer of at least 3")
+        if not 0 <= rounding < 0.5:
+            raise ValueError("rounding must be at least 0 and less than 0.5")
+        if lengthscale is not None and (not np.isfinite(lengthscale) or lengthscale <= 0):
+            raise ValueError("lengthscale must be finite and positive")
+
+        lims = np.asarray(lims, dtype=float)
+        if lims.shape != (2, 2):
+            raise ValueError("lims must contain lower and upper (x, y) bounds")
+        Xmin, Xmax = lims
+        domain_size = Xmax - Xmin
+        if not np.all(np.isfinite(domain_size) & (domain_size > 0)):
+            raise ValueError("lims must define a finite domain with positive width and height")
+
+        self.name = name
+        self.dist_req = dist_req
+
+        # Choose the size and leave room for the obstacle at any rotation.
+        short_side = domain_size.min()
+        max_radius = np.random.uniform(0.15, 0.25) * short_side
+        margin = max_radius + 0.05 * short_side
+        center = np.random.uniform(Xmin + margin, Xmax - margin)
+        angle = np.random.uniform(0, 2 * np.pi)
+
+        # Sample a separate radius along each ray and keep the outline in angular order.
+        angular_jitter = min(0.2, 2 / n_sides)
+        offsets = np.random.uniform(-angular_jitter, angular_jitter, n_sides)
+        angles = angle + (2 * np.pi / n_sides) * (np.arange(n_sides) + offsets)
+        radius_jitter = 0.25
+        outline = self._sample_outline(angles, radius_jitter)
+        points = center + (max_radius / (1 + radius_jitter)) * outline
+
+        center_point = Point(center)
+        boundary = ShapelyPolygon(points)
+        if not boundary.is_valid or not boundary.contains(center_point):
+            raise ValueError("The sampled polygon must be simple and contain its center")
+
+        # Keep the original outline if smaller trims still cross an edge or exclude the center.
+        if rounding > 0:
+            for _ in range(8):
+                rounded_points = self._round_corners(points, rounding, lengthscale)
+                if len(rounded_points) >= 3:
+                    rounded_boundary = ShapelyPolygon(rounded_points)
+                    if rounded_boundary.is_valid and rounded_boundary.contains(center_point):
+                        points = rounded_points
+                        break
+                rounding *= 0.5
+
+        # Connect the boundary points, including the closing segment.
+        self.points = points
+        n_points = len(points)
+        indices = np.arange(n_points)
+        self.segments = np.column_stack((indices, (indices + 1) % n_points))
+
+        if hole:
+            self.hole = [center]
+        else:
+            self.hole = False
+
+    @staticmethod
+    def _sample_outline(angles, radius_jitter):
+        n_sides = len(angles)
+        directions = np.column_stack((np.cos(angles), np.sin(angles)))
+
+        # Average nearby radii around the closed outline to soften high side counts.
+        half_window = n_sides // 12
+        weights = np.hanning(2 * half_window + 3)[1:-1]
+        weights /= weights.sum()
+
+        radii = np.random.uniform(1 - radius_jitter, 1 + radius_jitter, n_sides)
+        radii = np.convolve(np.pad(radii, half_window, mode="wrap"), weights, mode="valid")
+        return directions * radii[:, None]
+
+    @staticmethod
+    def _round_corners(points, rounding, lengthscale):
+        side_vectors = np.roll(points, -1, axis=0) - points
+        side_lengths = np.linalg.norm(side_vectors, axis=1)
+        tangents = side_vectors / side_lengths[:, None]
+
+        max_turn = np.deg2rad(10)
+        arcs = []
+        for i, corner in enumerate(points):
+            incoming, outgoing = tangents[i - 1], tangents[i]
+            trim = rounding * min(side_lengths[i - 1], side_lengths[i])
+            normal = np.array([-incoming[1], incoming[0]])
+            turn = np.arctan2(np.dot(normal, outgoing), np.dot(incoming, outgoing))
+            if abs(turn) < 1e-10:
+                arcs.append(corner[None, :])
+                continue
+
+            # The arc meets each straight side at its trim point with a matching tangent.
+            start = corner - trim * incoming
+            radius = trim / np.tan(turn / 2)
+            n_segments = int(np.ceil(abs(turn) / max_turn))
+            if lengthscale is not None:
+                arc_length = abs(radius * turn)
+                n_segments = max(n_segments, int(np.ceil(arc_length / lengthscale)))
+
+            angles = np.linspace(0, turn, n_segments + 1)
+            along = radius * np.sin(angles)
+            normal_offset = radius * (2 * np.sin(angles / 2) ** 2)
+            arc = start + along[:, None] * incoming + normal_offset[:, None] * normal
+            arc[-1] = corner + trim * outgoing
+            arcs.append(arc)
+
+        rounded_points = np.concatenate(arcs, axis=0)
+        # Tiny trim distances can collapse consecutive samples to the same point.
+        distinct = np.any(rounded_points != np.roll(rounded_points, 1, axis=0), axis=1)
+        return rounded_points[distinct]
 
 
 class Box(MeshFacet):
