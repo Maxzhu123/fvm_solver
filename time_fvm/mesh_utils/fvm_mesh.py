@@ -125,7 +125,7 @@ class FVMMesh2D(FVMMesh):
         self.n_bc_facet = bc_facet_mask.sum().item()
         assert facets.shape[0] == bc_facet_mask.shape[0], f'Different number of facets from bc facet mask {facets.shape = }, {bc_facet_mask.shape = }'
 
-        c_print(f'Computing mesh properties', color="bright_magenta")
+        c_print(f'Computing mesh properties: cells={self.n_cells}', color="bright_magenta")
         self._compute_facet_props(vertices, cells, facets)
 
     def _compute_facet_props(self, vertices, cells, facets):

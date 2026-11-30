@@ -18,10 +18,10 @@ def main():
     cfg: ConfigFVM = ConfigEllipse()
     phy_setup = FluidConstitution2D(cfg, dim=2)
 
-    new_mesh = False
-    cfg.profile = True
-    cfg.min_A = 5e-6
-    cfg.max_A = 1e-5
+    new_mesh = True
+    cfg.profile = False
+    cfg.min_A = 6e-5
+    cfg.max_A = 12e-5
     cfg.n_iter = 5000
 
     if new_mesh:
