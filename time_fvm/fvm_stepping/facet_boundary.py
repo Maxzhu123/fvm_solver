@@ -106,7 +106,7 @@ class BoundarySetter:
         # Normal vector of facets
         n_hats = mesh.normals_hat.squeeze()[where_neum['facet']]  # shape = [n_neum_facets, 2]
         # Displacement from centroid to facet
-        cent_to_facet = mesh.cent_to_facet_disp[where_neum['cells']].squeeze()  # shape = [n_neum_facet, 3, 2]
+        cent_to_facet = mesh.cent_to_facet_disp[where_neum['cells']].squeeze(-1)  # shape = [n_neum_facet, 3, 2]
         r = cent_to_facet[torch.arange(cent_to_facet.shape[0]), where_neum['cell_facet_id']]  # shape = [n_neum_facet, 2]
         # Normal component of r
         d = n_hats * (r * n_hats).sum(dim=1, keepdim=True)  # shape = [n_neum_facet, 2]
@@ -265,8 +265,7 @@ class BoundarySetter:
         # For Dirichlet entries, the prescribed value should override any extracted value.
         b_bc[dirich_mask] = E_props.dirich_val
         # For Neumann entries, add the offset computed from the facet distance.
-        # Here, we select the proper component value from self.neumann_val using comp_idx.
-        b_bc[neum_mask] = E_props.neumann_val[comp_idx[neum_mask]] * E_props.mesh.facet_dists_bc.flatten()[neum_mask]
+        b_bc[neum_mask] = E_props.neumann_val * E_props.mesh.facet_dists_bc.flatten()[neum_mask]
 
         return A_bc, b_bc
 

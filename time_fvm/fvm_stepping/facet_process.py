@@ -3,7 +3,7 @@ from cprint import c_print
 import torch
 
 from time_fvm.mesh_utils.mesh_store import Facet
-from time_fvm.utils.sparse import combine_facet_operators, lift_sparse_matrix, interleave_sparse_rows, to_sparse, SPM
+from time_fvm.utils.sparse import interleave_sparse_rows, to_sparse, SPM
 from time_fvm.fvm_stepping.facet_boundary import BoundarySetter
 from time_fvm.fvm_stepping.limiter import SlopeLimiter
 from time_fvm.utils.reconstruction_kernel import limit_face_projection
@@ -34,11 +34,8 @@ class MeshCache:
     normals: torch.Tensor               # (n_facets, dim)
     facet_size: torch.Tensor            # (n_facets, 1)
     normals_hat: torch.Tensor           # (n_facets, dim, 1)
-    X_orthog: torch.Tensor              # (n_facets, dim, 1)
-    cell_disps: torch.Tensor            # (n_facets, dim)
-    facet_to_cell_main: torch.Tensor    # (n_facets_m, 2)
-    face_cell_indices: torch.Tensor    # (n_facets, 2); boundary cell repeated on both sides
-    cell_dist_proj: torch.Tensor        # (n_facets_m)
+    tangential_disp: torch.Tensor       # (n_facets, dim)
+    face_samples: torch.Tensor          # (n_facets, 2), indices into [cells; boundary values]
     cell_facet_signs: torch.Tensor      # (3 * n_cells)  flattened
     cell_to_facet: torch.Tensor         # (3 * n_cells)  flattened
     cent_to_facet_disp: torch.Tensor    # (n_cells, 3, dim, 1)
@@ -53,8 +50,8 @@ class MeshCache:
 
     # Calculations
     G_mats: SPM                     # sparse SPM (dim*n_cells, n_cells + n_facets_bc)
-    A_face_grad: SPM                # sparse SPM (n_facets*n_comp, n_cells*n_comp)
-    b_face_grad: torch.Tensor       # (n_facets*n_comp,)
+    inv_normal_distance: torch.Tensor   # (n_facets, n_comp), zero for prescribed derivatives
+    normal_grad_bc: torch.Tensor        # (n_facets, n_comp)
     flux_mat: SPM                   # (n_cells, n_facets)
 
     def __init__(self, mesh_setup: FVMMesh, n_comp: int, device: str):
@@ -68,7 +65,6 @@ class MeshCache:
         self.n_facets_bc = int(mesh_setup.bc_facet_mask.sum().item())
 
         # --- Copy tensors to device ---
-        self.facet_to_cell_main = mesh_setup.facet_to_cell_main.to(device)
         self.cent_to_facet_disp = mesh_setup.cent_to_facet_disp.to(device).unsqueeze(-1)
         self.cell_facet_signs = (-mesh_setup.cell_facet_signs + 1 / 2).to(torch.int32).view(self.n_neigh * self.n_cells).to(device)    # From {-1, 1} to {0, 1}
         self.cell_to_facet = mesh_setup.cell_to_facet.view(self.n_neigh * self.n_cells).int().to(device)
@@ -76,7 +72,7 @@ class MeshCache:
         self.bc_facet_mask = mesh_setup.bc_facet_mask.to(device)
 
         # Least squares gradient compute
-        (cell_disps, facet_dists_bc, G_mats, neigh_combine) = mesh_setup.cell_grad_stuff
+        (_, facet_dists_bc, G_mats, neigh_combine) = mesh_setup.cell_grad_stuff
         self.facet_dists_bc = facet_dists_bc.to(device).unsqueeze(-1).expand(-1, n_comp)
         G_mats = interleave_sparse_rows(G_mats) # Want output to be easily reshaped.
         # G_mats rows sum to zero (least-squares gradient): use the DIFF form so
@@ -84,130 +80,46 @@ class MeshCache:
         self.G_mats = to_sparse(G_mats, device, ref_div=self.dim)
         self.neigh_combine = neigh_combine.to(device).int()
 
-        self.cell_disps = cell_disps.to(device)
         self.normals = mesh_setup.normals.to(device)
         self.facet_size = torch.norm(self.normals, dim=1, keepdim=True).to(device)
         normal_hat = self.normals / self.facet_size
         self.normals_hat = normal_hat.unsqueeze(-1)
 
-        # --- Non-orthogonal correction ---
-        cell_disps_full = torch.full((self.n_facets, self.dim), float("nan"), device=device)
-        cell_disps_full[~self.bc_facet_mask] = self.cell_disps
-        d_cos_theta = (normal_hat * cell_disps_full).sum(dim=1)
-        self.cell_dist_proj = d_cos_theta
-        X_orthog = cell_disps_full / d_cos_theta.unsqueeze(-1) - normal_hat
-        X_orthog[self.bc_facet_mask] = 0                # Boundary edges with neumann BCS are automatically exact.
-        self.X_orthog = X_orthog.unsqueeze(dim=-1)
+        # Interior differences span cell centres. Boundary differences end at the face.
+        bc = self.bc_facet_mask
+        self.face_samples = torch.empty((self.n_facets, 2), dtype=torch.int32, device=device)
+        self.face_samples[~bc] = mesh_setup.facet_to_cell_main.to(device=device, dtype=torch.int32)
+        self.face_samples[bc, 0] = self.facet_to_cell_bc.int()
+        self.face_samples[bc, 1] = self.n_cells + torch.arange(self.n_facets_bc, device=device, dtype=torch.int32)
 
-        # --- Boundary facet side tracking ---
-        face_assigned = torch.zeros((self.n_facets, self.dim), dtype=torch.bool, device=device)
-        face_assigned[self.cell_to_facet, self.cell_facet_signs] = True
-        assigned_boundary = face_assigned[self.bc_facet_mask]
-        self.bc_facet_side = (~assigned_boundary).float().argmax(dim=1).int()
+        points = torch.cat((mesh_setup.centroids, mesh_setup.midpoints[mesh_setup.bc_facet_mask])).to(device)
+        left, right = self.face_samples.unbind(dim=1)
+        disp = points[right] - points[left]
+        normal_distance = (disp * normal_hat).sum(dim=1, keepdim=True)
+        self.tangential_disp = disp - normal_distance * normal_hat
+        self.inv_normal_distance = normal_distance.reciprocal().expand(-1, n_comp).contiguous()
+
+        # Positive signed distance puts the boundary value on the right side of the oriented face.
+        self.bc_facet_side = (normal_distance[bc, 0] > 0).int()
         self.bc_locations = torch.where(self.bc_facet_mask)[0].int()
-
-        # Cache the inverse mapping for gradient averaging. Boundary faces use
-        # their adjacent cell gradient on both sides, matching the former scatter.
-        self.face_cell_indices = torch.empty((self.n_facets, 2), dtype=torch.int32, device=device)
-        cell_ids = torch.arange(self.n_cells, dtype=torch.int32, device=device).repeat_interleave(self.n_neigh)
-        self.face_cell_indices[self.cell_to_facet, self.cell_facet_signs] = cell_ids
-        self.face_cell_indices[self.bc_locations, self.bc_facet_side] = self.facet_to_cell_bc.to(torch.int32)
 
         # Flux matrix
         self.flux_mat = self._build_flux_mat()
 
     def clear_temp(self):
         """ Release device tensors that are no longer needed after initialisation. """
-        del self.facet_dists_bc, self.cell_dist_proj, self.facet_to_cell_main, self.cell_disps
+        del self.facet_dists_bc
         del self.bc_facet_mask, self.flux_mat
         torch.cuda.empty_cache()
         c_print(f'Deleted Mesh temp variables', color="magenta")
 
-    def build_spm_face_grads(self, n_comp: int, dirich_mask: torch.Tensor, neumann_mask: torch.Tensor, dirich_val: torch.Tensor, neumann_val: torch.Tensor):
-        """Build sparse operators to compute normal face gradients from cell values.
-
-        Constructs the sparse matrix/operator and offset vector used to compute
-        dU/dn on each face from cell-centered values and boundary conditions.
-        """
-        device = self.device
-
-        n_facets = self.facet_to_cell_main.shape[0]  # number of main facets
-        n_cells = self.n_cells
-        n_bc = self.n_facets_bc  # number of boundary facets
-
-        """ Main faces"""
-        # For each face, we have two contributions.
-        # Create row indices: each face i gives two rows (one per contribution).
-        rows = torch.arange(n_facets, device=device).repeat_interleave(2)
-
-        # Flatten the cell indices from self.facet_to_cell_main.
-        cols = self.facet_to_cell_main.reshape(-1)
-
-        # We want, for each face i, to assign:
-        #   - For the first cell (cols entry from self.facet_to_cell_main[i, 0]): -1/d_i
-        #   - For the second cell (cols entry from self.facet_to_cell_main[i, 1]): +1/d_i
-        #
-        # To do this, we first repeat the cell distances for each face:
-        cell_dist_rep = self.cell_dist_proj[~self.bc_facet_mask].repeat_interleave(2)  # shape (2*n_facets,)
-        # Create a vector with the appropriate signs: first -1 then +1 for each face.
-        face_signs = torch.tensor([-1, 1], device=device, dtype=torch.float32).repeat(n_facets)
-        # Now compute the nonzero values.
-        vals = face_signs / cell_dist_rep
-
-        # Build the sparse matrix A_face.
-        A_face = torch.sparse_coo_tensor(
-            torch.stack([rows, cols]),
-            vals,
-            size=(n_facets, n_cells))
-
-        A_face_grad_main = lift_sparse_matrix(A_face, n_comp)
-
-        """ Boundary faces """
-        # --- Prepare flattened indices for boundary rows ---
-        # Each boundary facet gives n_comp rows.
-        bc_rows = torch.arange(n_bc, device=device).unsqueeze(1).expand(n_bc, n_comp).reshape(-1)
-        # Also record the component index for each entry.
-        comp_idx = torch.arange(n_comp, device=device).unsqueeze(0).expand(n_bc, n_comp).reshape(-1)
-
-        # Flatten the condition masks.
-        dirich_mask_flat = dirich_mask.reshape(-1)  # True where gradient BC is given as Dirichlet
-        neum_mask_flat = neumann_mask.reshape(-1)  # True where gradient BC is Neumann
-        # Identify the flattened rows corresponding to Dirichlet gradient entries, with facet index .
-        dirich_rows = torch.nonzero(dirich_mask_flat, as_tuple=False).squeeze(1)
-        dirich_facet_idx = bc_rows[dirich_rows]
-        # Neumann
-        neum_rows_all = torch.nonzero(neum_mask_flat, as_tuple=False).squeeze(1)
-        neum_comp = comp_idx[neum_rows_all]
-
-        # --- Build the sparse matrix A_grad_bc ---
-        # For Dirichlet entries, we want:
-        #   coefficient = -1 / facet_dists_bc[facet]  at the column corresponding to
-        #   cell = self.facet_to_cell_bc[facet] and component c.
-        # For boundary facet i and component c, the cell value is at: col = self.facet_to_cell_bc[i] * n_comp + c
-        cols = self.facet_to_cell_bc[dirich_facet_idx] * n_comp + comp_idx[dirich_rows]
-        # The coefficient for each Dirichlet entry is -1/facet_dists_bc (for the corresponding boundary facet).
-        vals = -1.0 / self.facet_dists_bc[dirich_facet_idx, 0]  # shape: (n_dirich_entries,)
-        # The size of the lifted matrix is (n_bc*n_comp, n_cells*n_comp)
-        size_grad = (n_bc * n_comp, n_cells * n_comp)
-        indices = torch.stack([dirich_rows, cols], dim=0)
-        A_grad_bc = torch.sparse_coo_tensor(indices, vals, size=size_grad)
-
-        # --- Build the offset vector b_grad_bc ---
-        # For Dirichlet entries:
-        #   b = (dirich_val)/facet_dists_bc (applied componentwise)
-        # For Neumann entries:
-        #   b = neumann_val (applied componentwise)
-        b_grad = torch.zeros(n_bc * n_comp, dtype=torch.float32, device=device)
-        # Handle Dirichlet gradient entries:
-        b_grad[dirich_rows] = dirich_val / self.facet_dists_bc[dirich_facet_idx, 0]
-        # Handle Neumann entries:
-        b_grad[neum_rows_all] = neumann_val[neum_comp]
-
-        A_face_grad, self.b_face_grad = combine_facet_operators(
-            A_face_grad_main, A_grad_bc, b_grad, self.bc_facet_mask, self.n_facets, self.n_cells, n_comp, device
-        )
-
-        self.A_face_grad = to_sparse(A_face_grad, device=device)
+    def set_gradient_bcs(self, dirich_mask, neumann_mask, neumann_val):
+        # Only interior and Dirichlet components use a difference quotient.
+        self.inv_normal_distance[self.bc_locations] *= dirich_mask
+        prescribed = torch.zeros_like(dirich_mask, dtype=self.normals.dtype)
+        prescribed[neumann_mask] = neumann_val
+        self.normal_grad_bc = torch.zeros_like(self.inv_normal_distance)
+        self.normal_grad_bc[self.bc_locations] = prescribed
 
     def _build_flux_mat(self, dtype=torch.float32):
         """
@@ -290,12 +202,7 @@ class FacetCalc:
         self._init_bc(bc_tags)
         c_print('_init_bc done', color="magenta")
 
-        # --- Build sparse face-gradient operators ---
-        mesh.build_spm_face_grads(self.n_comp, self.dirich_mask, self.neumann_mask, self.dirich_val, self.neumann_val)
-
-        # Decide which components gradients are needed:
-        # Vx, Vy, (Vz), rho, T
-        self.grad_comps = list(range(self.dim)) + [self.dim+1]
+        mesh.set_gradient_bcs(self.dirich_mask, self.neumann_mask, self.neumann_val)
 
         c_print('Complete init FVMEdgeInfo', color="magenta")
 
@@ -354,9 +261,8 @@ class FacetCalc:
         # Get values by facet, scatter left and right face values
         U_face_all = torch.empty((self.n_facets, 2, self.n_comp), device=self.device)  # shape = [n_facets, 2, n_comp+6]
         U_face_all[mesh.bc_locations, mesh.bc_facet_side] = U_facet_bc
-        # Compute limited face values
-        cell_grads = self._limit_face_projection(Us, Us_cell_facet, cell_grads, U_face_all)
-        self.cell_grads = cell_grads    # Save for boundary conditions
+        # Save the limited gradients for the next boundary update. Keep the raw fit for the Dirichlet offset.
+        self.cell_grads = self._limit_face_projection(Us, Us_cell_facet, cell_grads, U_face_all)
 
         # Decompose components back
         self.Vs_facet = U_face_all[:, :, :dim]                   # shape = [n_facets, facets=2, n_comp=dim]
@@ -367,32 +273,34 @@ class FacetCalc:
         self.phi = (self.Vs_facet * mesh.normals.unsqueeze(1)).sum(dim=-1) # shape = [n_facets, facets=2, ]
 
         # Compute gradients of velocity and temperature on each face, with non-orthogonal correction.
-        self.grad_V, self.grad_T_n = self._compute_face_gradients(Us, cell_grads)
+        self.grad_V, self.grad_T_n = self._compute_face_gradients(Us_cell_facet, self.cell_grads, cell_grads)
 
-    def _compute_face_gradients(self, Us, cell_grads):
-        """ Compute corrected face gradients from limited cell gradients. """
-        if Us.is_cuda:      # Triton kernel for speed.
-            return compute_face_gradients(self.mesh, Us, cell_grads)
+    def _compute_face_gradients(self, samples, limited_grads, raw_grads):
+        """Correct the normal derivative while retaining the reconstructed tangential gradient."""
+        mesh = self.mesh
+        if samples.is_cuda:
+            return compute_face_gradients(mesh, samples, limited_grads, raw_grads)
 
-        mesh, dim = self.mesh, self.dim
-        # Compute face and cell gradients of velocity and temperature
-        grad_F = cell_grads[:, :, self.grad_comps].reshape(self.n_cells, dim*(dim+1))      # shape = [n_cells, dim * (dim+1)]
-        # Average limited gradients directly from the adjacent cells.
-        grad_F_lstsq = 0.5 * (grad_F[mesh.face_cell_indices[:, 0]] + grad_F[mesh.face_cell_indices[:, 1]])
-        grad_F_lstsq = grad_F_lstsq.reshape(self.n_facets, dim, dim+1)   # shape = [n_facets, dim, dim+1]
+        left, right = mesh.face_samples.unbind(dim=1)
+        # Boundary samples have a prescribed or reconstructed value and share the adjacent cell's gradient.
+        right_cell = torch.where(right < self.n_cells, right, left)
+        face_grad = 0.5 * (limited_grads[left] + limited_grads[right_cell])
 
-        # Get face gradients using direct cell to face gradient operator.
-        grad_faces_n = self._face_grads(Us)                             # shape = [n_faces, n_comp]
-        grad_F_dn = grad_faces_n[:, self.grad_comps]                    # shape = [n_faces, dim+1]
+        # For displacement d = d_n * normal + d_t, du/dn = (delta_u - grad_u · d_t) / d_n.
+        # At a Dirichlet face the raw cell fit recovers the tangential variation of a linear field.
+        skew = (face_grad * mesh.tangential_disp.unsqueeze(-1)).sum(dim=1)
+        bc = mesh.bc_locations
+        bc_grad = raw_grads[mesh.facet_to_cell_bc]
+        skew[bc] = (bc_grad * mesh.tangential_disp[bc].unsqueeze(-1)).sum(dim=1)
+        delta = samples[right] - samples[left]
+        inv_dist = mesh.inv_normal_distance
+        dn = torch.where(inv_dist != 0., (delta - skew) * inv_dist, mesh.normal_grad_bc)
 
-        # Non-orthogonal correction for facet gradient: n . grad(U)_f = C du + (n - C d) . grad(U)_f
-        # Remove parallel part of gradient
-        dFdn_correct = grad_F_dn - (grad_F_lstsq * mesh.X_orthog).sum(dim=1)      # shape = [n_facets, dim]
-        # Replace normal part of gradient with facet gradient
-        grad_F_dot_n = (grad_F_lstsq * mesh.normals_hat).sum(dim=1, keepdim=True)       # shape = [n_facets, 1, dim]
-        grad_F = grad_F_lstsq + (dFdn_correct.unsqueeze(1) - grad_F_dot_n) * mesh.normals_hat            # [n_facets, dim, dim+1]
-
-        return grad_F[:, :, :dim], dFdn_correct[:, -1]
+        # Replace the normal component of each velocity gradient, preserving its tangential part.
+        normal = mesh.normals_hat
+        grad_v = face_grad[:, :, :self.dim]
+        grad_v = grad_v + (dn[:, :self.dim] - (grad_v * normal).sum(dim=1)).unsqueeze(1) * normal
+        return grad_v, dn[:, -1]
 
     def _limit_face_vals(self, Us, Us_cell_facet, cell_grads):
         """ Limited B-J scheme for cell to facet interpolation.
@@ -442,35 +350,3 @@ class FacetCalc:
         combined_grad = self.mesh.G_mats.spMM(Us_cell_face)  # combined_grad.shape == [n_cells*dim, N_component]
         cell_grads = combined_grad.view(self.n_cells, self.dim, self.n_comp)    # shape = [n_cells, dim, N_component]
         return cell_grads
-
-    def _face_grads(self, Us):
-        """ n . grad(U) on faces.
-
-            Us.shape = (n_cells, N_component)
-            Returns: shape = [n_facets, N_component]
-        """
-         # U_centroid = Us[self.edge_to_tri_main]      # shape = [n_facets, 2, N_component]
-        # dU = U_centroid[:, 1] - U_centroid[:, 0]        # shape = [n_facets, N_component]
-        # dUdn_face = torch.empty((self.n_facets, self.n_comp), device=self.device)
-        # dUdn_face_m = dU / self.cell_dist.unsqueeze(-1)       # shape = [n_facets, N_component]
-        # # print(f'{dUdn_face.shape = }, {self.bc_edge_mask.shape = }')
-        # dUdn_face[~self.bc_edge_mask] = dUdn_face_m
-        # #
-        # # On boundary. Either u or du/dn is given
-        # # Neumann: n.grad(u) = du/dn
-        # dUdn_face[self.neum_all] = self.neumann_val
-        #
-        # # Dirichlet: n.grad(u) = 1/d * (u_bc - u)
-        # u_centroid_bc = Us[self.edge_to_tri_bc]  # shape = [n_bc_edges, N_component]
-        # U_cent_bc_dir = u_centroid_bc[self.dirich_mask]     # shape = [n_dirich_edges]
-        # edge_dists = self.edge_dists_bc[self.dirich_mask]    # shape = [n_dirich_edges]
-        # dudn_face_bc_dir = (self.dirich_val - U_cent_bc_dir) / edge_dists
-        # dUdn_face[self.dirich_all] = dudn_face_bc_dir
-
-        # """ SPARSE"""
-        mesh = self.mesh
-        # dUdn_face_flat = torch.addmv(mesh.b_face_grad, mesh.A_face_grad, Us.flatten())
-        dUdn_face_flat = mesh.A_face_grad.spMV(Us.flatten(), mesh.b_face_grad)
-        dUdn_face = dUdn_face_flat.view(self.n_facets, self.n_comp)
-
-        return dUdn_face
