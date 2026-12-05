@@ -256,13 +256,13 @@ class FacetCalc:
 
         U_facet_bc = self.boundary_setter.set_face_values(Us, self.cell_grads)      # shape = [n_facets_bc, n_comp]
         Us_cell_facet = torch.cat([Us, U_facet_bc])         # shape = [n_cells + n_facets_bc, n_comp]
-        cell_grads = self._cell_grads(Us_cell_facet)        # shape = [n_cells, 2, n_comp]
+        raw_cell_grads = self._cell_grads(Us_cell_facet)
 
         # Get values by facet, scatter left and right face values
         U_face_all = torch.empty((self.n_facets, 2, self.n_comp), device=self.device)  # shape = [n_facets, 2, n_comp+6]
         U_face_all[mesh.bc_locations, mesh.bc_facet_side] = U_facet_bc
-        # Save the limited gradients for the next boundary update. Keep the raw fit for the Dirichlet offset.
-        self.cell_grads = self._limit_face_projection(Us, Us_cell_facet, cell_grads, U_face_all)
+        # Limit the face states and retain the limited gradients for the next boundary update.
+        self.cell_grads = self._limit_face_projection(Us, Us_cell_facet, raw_cell_grads, U_face_all)
 
         # Decompose components back
         self.Vs_facet = U_face_all[:, :, :dim]                   # shape = [n_facets, facets=2, n_comp=dim]
@@ -272,26 +272,22 @@ class FacetCalc:
         self.mom_facet, _, self.Q_facet = self.phy_setup.primatives_to_state(self.Vs_facet, self.rho_facet, self.T_facet)
         self.phi = (self.Vs_facet * mesh.normals.unsqueeze(1)).sum(dim=-1) # shape = [n_facets, facets=2, ]
 
-        # Compute gradients of velocity and temperature on each face, with non-orthogonal correction.
-        self.grad_V, self.grad_T_n = self._compute_face_gradients(Us_cell_facet, self.cell_grads, cell_grads)
+        # Diffusion uses the unlimited fit with the two-point normal correction.
+        self.grad_V, self.grad_T_n = self._compute_face_gradients(Us_cell_facet, raw_cell_grads)
 
-    def _compute_face_gradients(self, samples, limited_grads, raw_grads):
-        """Correct the normal derivative while retaining the reconstructed tangential gradient."""
+    def _compute_face_gradients(self, samples, cell_grads):
+        """Correct the normal derivative while retaining the unlimited tangential gradient."""
         mesh = self.mesh
         if samples.is_cuda:
-            return compute_face_gradients(mesh, samples, limited_grads, raw_grads)
+            return compute_face_gradients(mesh, samples, cell_grads)
 
         left, right = mesh.face_samples.unbind(dim=1)
         # Boundary samples have a prescribed or reconstructed value and share the adjacent cell's gradient.
         right_cell = torch.where(right < self.n_cells, right, left)
-        face_grad = 0.5 * (limited_grads[left] + limited_grads[right_cell])
+        face_grad = 0.5 * (cell_grads[left] + cell_grads[right_cell])
 
         # For displacement d = d_n * normal + d_t, du/dn = (delta_u - grad_u · d_t) / d_n.
-        # At a Dirichlet face the raw cell fit recovers the tangential variation of a linear field.
         skew = (face_grad * mesh.tangential_disp.unsqueeze(-1)).sum(dim=1)
-        bc = mesh.bc_locations
-        bc_grad = raw_grads[mesh.facet_to_cell_bc]
-        skew[bc] = (bc_grad * mesh.tangential_disp[bc].unsqueeze(-1)).sum(dim=1)
         delta = samples[right] - samples[left]
         inv_dist = mesh.inv_normal_distance
         dn = torch.where(inv_dist != 0., (delta - skew) * inv_dist, mesh.normal_grad_bc)

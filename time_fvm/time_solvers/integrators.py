@@ -1,5 +1,4 @@
 from typing import TYPE_CHECKING
-from collections import deque
 import torch
 
 from time_fvm.time_solvers.t_solvers import TSolver, FVMCells
@@ -98,119 +97,142 @@ class RK3_SSP4(TSolver, Adaptive):
 
 
 class Adams3PC(TSolver, Adaptive):
-    """ Adams–Bashforth–Moulton predictor corrector 3 solver
-        Non-Markov solver.
+    """Variable-step AB3 predictor / AM3 corrector for an autonomous residual.
+
+    Two SSPRK3 startup steps build actual derivative history. At equal step
+    sizes the predictor weights are (23, -16, 5)/12 and the corrector weights
+    are (5, 8, -1)/12. The accepted step is not retried by this controller.
     """
     def __init__(self, cells: FVMCells, equation, cfg: ConfigFVM):
         super().__init__(cells, eq=equation, cfg=cfg)
-        self.eq: FVMEquation = equation
+        # The AM3/trapezoidal difference is O(h^3), hence exponent 1/3.
+        self._adapt_init(order=3, atol=2e-3, rtol=2e-3, mtol=1e-7,
+                         alphas=(0.9, 0.99), device=cfg.device)
+        self._startup_steps = 0
+        self._f_prev = self._f_prev2 = None
+        self._h_prev = self._h_prev2 = None
 
-        self.prev_dUdt = deque(maxlen=2)
-        self._adapt_init(order=4, atol=2e-3, rtol=2e-3, mtol=1e-7, alphas=(0.9, 0.99), dt_min=self.dt/2, device=cfg.device)
-        self.need_init = True
+    @staticmethod
+    def _predictor_weights(h, h_prev, h_prev2):
+        """Integrals of Lagrange bases on normalized nodes 0, -a, -b."""
+        a = h_prev / h
+        b = (h_prev + h_prev2) / h
+        w0 = 1 + (a + b) / (2 * a * b) + 1 / (3 * a * b)
+        w1 = -(1 / 3 + b / 2) / (a * (b - a))
+        w2 = (1 / 3 + a / 2) / (b * (b - a))
+        return w0, w1, w2
 
-    def _init_states(self, t):
-        prim, _ = self.cells.get_values()
-        dUdt_0 = self.eq.forward(prim, self.dt, t)
-
-        self.dUdt_m1 = dUdt_0
-        self.dUdt_m2 = dUdt_0
-
+    @staticmethod
+    def _corrector_weights(h, h_prev):
+        """Integrals of Lagrange bases on normalized nodes 1, 0, -a."""
+        a = h_prev / h
+        return ((1 / 3 + a / 2) / (1 + a),
+                0.5 + 1 / (6 * a),
+                -1 / (6 * a * (1 + a)))
 
     def _step(self, t):
+        U = self.cells.state
+        # The controller mutates self.dt; history must retain the step used.
+        h = self.dt.clone()
+        f0 = self._forward_state(U)
+        if self._startup_steps < 2:
+            # SSPRK3 startup builds the two previous derivatives.
+            f1 = self._forward_state(U + h * f0)
+            f2 = self._forward_state(U + h * 0.25 * (f0 + f1))
+            high = h * (f0 / 6 + f1 / 6 + (2 / 3) * f2)
+            # Trapezoidal estimate from the first two startup stages.
+            low = h * 0.5 * (f0 + f1)
+            self._startup_steps += 1
+        else:
+            # AB3 predictor with weights for the actual step sizes.
+            b0, b1, b2 = self._predictor_weights(h, self._h_prev, self._h_prev2)
+            predicted = U + h * (b0 * f0 + b1 * self._f_prev + b2 * self._f_prev2)
+            fp = self._forward_state(predicted)
+
+            # AM3 corrector and trapezoidal estimate share the endpoint derivative.
+            cp, c0, cm = self._corrector_weights(h, self._h_prev)
+            high = h * (cp * fp + c0 * f0 + cm * self._f_prev)
+            low = h * 0.5 * (fp + f0)
+
+        # Shift the derivative and step-size history together.
+        self._f_prev2, self._f_prev = self._f_prev, f0
+        self._h_prev2, self._h_prev = self._h_prev, h
+        self.update_stepsize(high, low, U)
+        return U + high
+
+    def update_stepsize(self, high, low, U):
+        """Retain smoothed adaptation, with finite growth for zero error.
+
+        Ratio bounds limit extrapolation of the multistep history; they do
+        not supply a CFL condition, positivity guarantee, or step rejection.
         """
-        U_a = U_t + dt/2 * [3 * f(U_t) - f(U_{t-1})]
-        U_{t+1} = U_t + dt/12 * [5 * f(U_a) + 8 * f(U_{t}) - 1 * f(U_{t-1})]
-        :param t:
-        :return:
-        """
-        if self.need_init:
-            self._init_states(t)
-            self.need_init = False
+        # Compare increments using a separate scale for each conserved component.
+        scale = (self.atol + self.rtol * torch.norm(high, dim=0)
+                 + self.mtol * torch.norm(U, dim=0))
+        error = (torch.norm(high - low, dim=0) / scale).mean()
 
-        prim_t, U_0 = self.cells.get_values()
-
-        dUdt_0 = self.eq.forward(prim_t, self.dt, t)
-        dUdt_m1 = self.dUdt_m1
-        dUdt_m2 = self.dUdt_m2
-
-        # U_a = U_t + dt/2 * [3 * f(U_t) - f(U_{t-1})]
-        # U_ac = U_0 + self.dt * dUdt_0
-        # U_a = U_0 + self.dt/2 * (3 * dUdt_0 - dUdt_m1)
-        # U_a = U_0 + self.dt / 12 * (23 * dUdt_0 - 16 * dUdt_m1 + 6 * dUdt_m2)
-        # U_a = 1/3 * U_a  + 1/3 * U_ab  + 1/3 * U_ac
-        U_a = U_0 + self.dt / 36 * (53 * dUdt_0 - 22 * dUdt_m1 + 6 * dUdt_m2)
-
-        # U_{t+1} = U_t + dt/12 * [5 * f(U_a) + 8 * f(U_{t}) - 1 * f(U_{t-1})]
-        dUdt_a = self._forward_state(U_a)
-        dU_high = self.dt/12 * (5 * dUdt_a + 8 * dUdt_0 - dUdt_m1)
-        dU_low = self.dt/2 * (dUdt_a + dUdt_0)
-        U_1_high =  U_0 + dU_high
+        # Keep growth finite at zero error and bound the next step ratio.
+        factor = 0.9 * error.clamp_min(torch.finfo(error.dtype).eps).pow(-1 / self.order)
+        alpha = torch.where(error > 1, self.alphas[0], self.alphas[1])
+        ratio = (alpha + (1 - alpha) * factor).clamp(min=0.2, max=1.5)
+        self.dt.mul_(ratio)
 
 
-        # Update buffer
-        self.dUdt_m2 = dUdt_m1
-        self.dUdt_m1 = dUdt_0
+class Adams4PC(Adams3PC):
+    """Variable-step AB3 predictor / AM4 corrector, two RHS calls per PC step.
 
-        self.update_stepsize(dU_high, dU_low, U_0)
-
-        return U_1_high
-
-
-class Adams4PC(TSolver, Adaptive):
-    """ Adams–Bashforth–Moulton predictor corrector 4 solver
-        Non-Markov solver.
+    Two RK4 startup steps build history at the supplied initial step size.
+    Adaptation starts with the first PC step, using the AM4/AM3 difference
+    without an extra RHS evaluation. No iterative correction is performed.
     """
     def __init__(self, cells: FVMCells, equation, cfg: ConfigFVM):
-        super().__init__(cells, eq=equation, cfg=cfg)
-        self.eq: FVMEquation = equation
+        super().__init__(cells, equation, cfg)
+        self._adapt_init(order=4, atol=1e-3, rtol=1e-3, mtol=1e-6,
+                         alphas=(0.9, 0.99), device=cfg.device)
 
-        self.prev_dUdt = deque(maxlen=2)
-        self._adapt_init(order=4, atol=1e-3, rtol=1e-3, mtol=1e-6, alphas=(0.9, 0.99), dt_min=self.dt/2, device=cfg.device)
-        self.need_init = True
-
-    def _init_states(self, t):
-        prim, _ = self.cells.get_values()
-        dUdt_0 = self.eq.forward(prim)
-
-        self.dUdt_m1 = dUdt_0
-        self.dUdt_m2 = dUdt_0
+    @staticmethod
+    def _corrector_weights(h, h_prev, h_prev2):
+        """Integrals of Lagrange bases on normalized nodes 1, 0, -a, -b."""
+        a = h_prev / h
+        b = (h_prev + h_prev2) / h
+        cp = (0.25 + (a + b) / 3 + a * b / 2) / ((1 + a) * (1 + b))
+        c0 = 0.5 + (a + b) / (6 * a * b) + 1 / (12 * a * b)
+        c1 = -(1 / 12 + b / 6) / (a * (1 + a) * (b - a))
+        c2 = (1 / 12 + a / 6) / (b * (1 + b) * (b - a))
+        return cp, c0, c1, c2
 
     def _step(self, t):
-        """
-        U_a = U_t + dt/24 * [55 * f(U_t) - 59 * f(U_{t-1}) + 37 * f(U_{t-2}) - 9 * f(U_{t-3})]  (Or other order predictor)
-        U_{t+1} = U_t + dt/24 * [9 * f(U_a) + 19 * f(U_{t}) - 5 * f(U_{t-1}) + f(U_{t-2})]
-        """
-        if self.need_init:
-            self._init_states(t)
-            self.need_init = False
+        U = self.cells.state
+        h = self.dt.clone()
+        f0 = self._forward_state(U)
+        starting = self._startup_steps < 2
+        if starting:
+            # RK4 startup uses the supplied step size for both steps.
+            f1 = self._forward_state(U + 0.5 * h * f0)
+            f2 = self._forward_state(U + 0.5 * h * f1)
+            f3 = self._forward_state(U + h * f2)
+            high = h * (f0 + 2 * f1 + 2 * f2 + f3) / 6
+            self._startup_steps += 1
+        else:
+            # Predict the endpoint using the same AB3 weights as Adams3PC.
+            b0, b1, b2 = self._predictor_weights(h, self._h_prev, self._h_prev2)
+            predicted = U + h * (b0 * f0 + b1 * self._f_prev + b2 * self._f_prev2)
+            fp = self._forward_state(predicted)
 
-        prim_t, U_0 = self.cells.get_values()
+            # AM4 corrector includes the second stored derivative.
+            cp, c0, c1, c2 = self._corrector_weights(h, self._h_prev, self._h_prev2)
+            high = h * (cp * fp + c0 * f0 + c1 * self._f_prev + c2 * self._f_prev2)
 
-        dUdt_0 = self.eq.forward(prim_t)
-        dUdt_m1 = self.dUdt_m1
-        dUdt_m2 = self.dUdt_m2
+            # AM3 supplies the lower-order estimate from the same evaluations.
+            lp, l0, lm = Adams3PC._corrector_weights(h, self._h_prev)
+            low = h * (lp * fp + l0 * f0 + lm * self._f_prev)
 
-        # Predictor step
-        # U_ac = U_t + self.dt  * dUdt_t
-        #U_a = U_0 + self.dt / 2 * (3 * dUdt_0 - dUdt_m1)
-        # U_a = U_0 + self.dt/12 * (23 * dUdt_0 - 16 * dUdt_m1 + 6 * dUdt_m2)
-        # U_a = 1/3 * U_a  + 1/3 * U_ab  + 1/3 * U_ac
-        U_a = U_0 + self.dt / 36 * (53 * dUdt_0 - 22 * dUdt_m1 + 6 * dUdt_m2)
-
-        # U_{t+1} = U_t + dt/24 * [9 * f(U_a) + 19 * f(U_{t}) - 5 * f(U_{t-1}) + f(U_{t-2})]
-        dUdt_a = self._forward_state(U_a, t)
-
-        dU_high = self.dt / 24 * (9 * dUdt_a + 19 * dUdt_0 - 5 * dUdt_m1 + dUdt_m2)
-        dU_low = self.dt / 12 * (5 * dUdt_a + 8 * dUdt_0 - dUdt_m1)
-        U_1_high =  U_0 + dU_high
-
-        # Update buffer
-        self.dUdt_m2 = dUdt_m1
-        self.dUdt_m1 = dUdt_0
-
-        self.update_stepsize(dU_high, dU_low, U_0)
-        return U_1_high
+        # Save the step just used before choosing the next one.
+        self._f_prev2, self._f_prev = self._f_prev, f0
+        self._h_prev2, self._h_prev = self._h_prev, h
+        if not starting:
+            self.update_stepsize(high, low, U)
+        return U + high
 
 
 class Butcher_Tables:

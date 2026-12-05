@@ -220,7 +220,7 @@ class FluidConstitution3D(FluidConstitution):
     def _strain_values(self, grad_V_t: torch.Tensor):
         """ Compute strain tensor:
                 epsilon = 0.5 * (grad(V) + grad(V).T)
-            Then compute the 2D invariants:
+            Then compute the 3D invariants:
                 I1 = tr(D)  (divergence)
                 I2 = tr(D^2) (Magnitude of deformation)
                 I3 = tr(D^3) (Asymmetry of deformation)
@@ -229,8 +229,8 @@ class FluidConstitution3D(FluidConstitution):
         D2 = D @ D
 
         # Invariants
-        I1 = D[:, 0, 0] + D[:, 1, 1]  # shape = [n_facets]
-        I2 = D2[:, 0, 0] + D2[:, 1, 1]
+        I1 = D[:, 0, 0] + D[:, 1, 1] + D[:, 2, 2]
+        I2 = D2[:, 0, 0] + D2[:, 1, 1] + D2[:, 2, 2]
         I3 = torch.einsum("...ij,...jk,...ki->...", D, D, D)
         return D, D2, I1, I2, I3
 
