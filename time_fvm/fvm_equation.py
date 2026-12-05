@@ -30,7 +30,7 @@ class FluidConstitution(ABC):
         self.mu_b = cfg.visc_bulk
         self.S_const = cfg.S_const
         self.C_v = cfg.C_v
-        self.visc_t_pow = cfg.visc_t_pow
+        self.visc_T_pow = cfg.visc_T_pow
         self.gamma = cfg.gamma
         self.R = self.C_v * (cfg.gamma - 1)
         self.thermal_cond = cfg.thermal_cond
@@ -43,7 +43,7 @@ class FluidConstitution(ABC):
     def _viscosities_at_temperature(self, T: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Return the Sutherland shear viscosity and quadratic bulk viscosity at T."""
         ratio = T / self.T_0
-        mu = self.mu * (ratio ** self.visc_t_pow) * (self.T_0 + self.S_const) / (T + self.S_const)
+        mu = self.mu * (ratio ** self.visc_T_pow) * (self.T_0 + self.S_const) / (T + self.S_const)
         mu_b = self.mu_b * ratio.square()
         return mu, mu_b
 

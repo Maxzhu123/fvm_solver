@@ -48,7 +48,7 @@ class ConfigFVM(ABC):
     visc_bulk: float = None
     thermal_cond: float = None
     S_const: float = None       # Sutherland's constant
-    visc_t_pow: float = None        # viscosity ~ T^visc_t_pow * visc_const
+    visc_T_pow: float = None        # viscosity ~ T^visc_T_pow * visc_const
     gamma: float = None  # Ratio of specific heats
     C_v: float = None     # Specific heat at constant volume
     # Viscosity options
@@ -123,7 +123,7 @@ class ConfigEllipse(ConfigFVM):
     visc_bulk: float = 15e-4
     thermal_cond: float = 1e-4
     S_const: float = 110.4       # Sutherland's constant
-    visc_t_pow: float = 1.5        # viscosity ~ T^visc_t_pow * visc_const
+    visc_T_pow: float = 1.5        # viscosity ~ T^visc_T_pow * visc_const
     gamma: float = 1.2  # Ratio of specific heats
     C_v: float = 2     # Specific heat at constant volume
     visc_model: ViscosityModel = ViscosityModel.Carreau
@@ -181,7 +181,7 @@ class ConfigNozzle(ConfigFVM):
     visc_bulk: float = 50e-5
     thermal_cond: float = 1e-6
     S_const: float = 110.4       # Sutherland's constant
-    visc_t_pow: float = 1.5        # viscosity ~ T^visc_t_pow * visc_const
+    visc_T_pow: float = 1.5        # viscosity ~ T^visc_T_pow * visc_const
     gamma: float = 1.2  # Ratio of specific heats
     C_v: float = 2     # Specific heat at constant volume
 
