@@ -52,6 +52,7 @@ class ConfigEllipse(ConfigFVM):
     visc_bulk: float = 1e-4
     thermal_cond: float = 1e-6
     S_const: float = 110.4       # Sutherland's constant
+    visc_t_pow: float = 1.5        # viscosity ~ T^visc_t_pow * visc_const
     gamma: float = 1.2  # Ratio of specific heats
     C_v: float = 2     # Specific heat at constant volume
 

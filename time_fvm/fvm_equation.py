@@ -30,9 +30,59 @@ class FluidConstitution(ABC):
         self.mu_b = cfg.visc_bulk
         self.S_const = cfg.S_const
         self.C_v = cfg.C_v
+        self.visc_t_pow = cfg.visc_t_pow
         self.gamma = cfg.gamma
         self.R = self.C_v * (cfg.gamma - 1)
         self.thermal_cond = cfg.thermal_cond
+
+        self.visc_model = cfg.visc_model
+        self.n = cfg.visc_n
+        self.min_fact = cfg.visc_min_factor
+        self.gamma_scale = cfg.visc_gamma_scale
+
+    def _viscosities_at_temperature(self, T: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the Sutherland shear viscosity and quadratic bulk viscosity at T."""
+        ratio = T / self.T_0
+        mu = self.mu * (ratio ** self.visc_t_pow) * (self.T_0 + self.S_const) / (T + self.S_const)
+        mu_b = self.mu_b * ratio.square()
+        return mu, mu_b
+
+    def _viscosity_coef(self, T, I1, I2):
+        """Return isotropic and shear stress coefficients from temperature and strain invariants."""
+        n = self.n                  # Power law index
+        min_fact = self.min_fact    # Minimum viscosity
+        gamma_scale = self.gamma_scale  # Shear scale where viscosity becomes non-newtonian.
+
+        mu, mu_b = self._viscosities_at_temperature(T)
+
+        a0 = -mu_b * I1
+        if self.visc_model == VM.Newtonian:
+            factor = 1
+        else:
+            # The shear rate excludes isotropic expansion in the spatial dimension.
+            gamma_dot_sq = 1e-9 + 2 * (I2 - I1.square() / self.dim).clamp(min=0)
+            if self.visc_model == VM.PowerLaw:
+                # Power law fluid with limiter
+                limit = 1 / min_fact
+                factor = gamma_scale ** (1-n) * gamma_dot_sq ** ((n-1)/2)
+                factor = limit * torch.tanh((factor / limit)**2)**(1/2)
+            elif self.visc_model == VM.Carreau:
+                # Carreau
+                factor = min_fact + (2 - 2 * min_fact) * (1 + 4*gamma_scale**(-2) * gamma_dot_sq)**((n-1)/2)
+                if n > 1:       # Shear thickening
+                    factor = factor - 2 + 2 * min_fact
+            elif self.visc_model == VM.HerschelBulkley:
+                # Herschel–Bulkley approximate
+                s = torch.sigmoid((gamma_scale - gamma_dot_sq.sqrt())/ (0.1 * gamma_scale))
+                factor = min_fact + (2.5 - min_fact) * s
+                if n > 1:       # Shear thickening
+                    factor = 1 / factor
+            else:
+                raise ValueError(f"Unknown viscosity model: {self.visc_model}")
+        a1 = -2 * mu * factor
+
+        self.mod = factor
+        return a0, a1
 
     def state_to_primative(self, state: torch.Tensor):
         """ Convert from conserved quantities (momentum, rho, energy) to primitives (velocity, rho, T) """
@@ -102,11 +152,6 @@ class FluidConstitution2D(FluidConstitution):
         super().__init__(cfg, dim)
         assert self.dim == 2, "Only for 2D fluids"
 
-        self.visc_model = cfg.visc_model
-        self.n = cfg.visc_n
-        self.min_fact = cfg.visc_min_factor
-        self.gamma_scale = cfg.visc_gamma_scale
-
     def _tau(self, E_props: FacetCalc):
         """ Compute stress tensor:
                 tau = a0 I + a1 (D - 0.5 I1 I)
@@ -132,56 +177,6 @@ class FluidConstitution2D(FluidConstitution):
         tau_xy = a1 * Dxy
         self.tau = torch.stack((tau_xx, tau_xy, tau_xy, tau_yy), dim=-1).reshape(-1, 2, 2)
 
-    def _viscosity_coef(self, T, I1, I2):
-        """ Get viscosity magnitudes a0 and a1.
-
-            For compressible fluids, use gamma_dot = sqrt(2 * D' : D')
-            Where D' = D - 1/2(div . u) I = D - 1/2 I1 I
-            This adjusts for distortional vs volumetric strain.
-        """
-        n = self.n                  # Power law index
-        min_fact = self.min_fact    # Minimum viscosity
-        gamma_scale = self.gamma_scale  # Shear scale where viscosity becomes non-newtonian.
-
-        # Viscoisty Coefficients
-        T_eff = T / self.T_0
-        # Viscosity = mu * (T/T0)^(3/2) * (T0 + S) / (T + S)
-        mu = self.mu * (T_eff * torch.sqrt(T_eff)) * (self.T_0 + self.S_const) / (T + self.S_const)  # shape = [n_facets]
-        # Bulk viscosity: Proportional to T^2
-        mu_b = self.mu_b * (T_eff**2)
-
-        # a0
-        a0 = -mu_b * I1       # shape = [n_facets, 1, 1]
-        # a1
-        if self.visc_model == VM.Newtonian:
-            factor = 1
-        else:
-            # D':D' = D:D - 1/2 I1^2
-            gamma_dot_sq = 1e-9 + 2 * (I2 - 1/2 * I1**2).clamp(min=0)
-            # print(f'{I2.mean() = }, {I2.quantile(0.1) = :.2g}, {I2.quantile(0.9) = :.2g}')
-            if self.visc_model == VM.PowerLaw:
-                # Power law fluid with limiter
-                limit = 1 / min_fact
-                factor = gamma_scale ** (1-n) * gamma_dot_sq ** ((n-1)/2)
-                factor = limit * torch.tanh((factor / limit)**2)**(1/2)
-            elif self.visc_model == VM.Carreau:
-                # Carreau
-                factor = min_fact + (2 - 2 * min_fact) * (1 + 4*gamma_scale**(-2) * gamma_dot_sq)**((n-1)/2)
-                if n > 1:       # Shear thickening
-                    factor = factor - 2 + 2 * min_fact
-            elif self.visc_model == VM.HerschelBulkley:
-                # Herschel–Bulkley approximate
-                s = torch.sigmoid((gamma_scale - gamma_dot_sq.sqrt())/ (0.1 * gamma_scale))
-                factor = min_fact + (2.5 - min_fact) * s
-                if n > 1:       # Shear thickening
-                    factor = 1 / factor
-            else:
-                raise ValueError(f"Unknown viscosity model: {self.visc_model}")
-        a1 = -2 * mu * factor
-
-        self.mod = factor
-        return a0, a1
-
 
 class FluidConstitution3D(FluidConstitution):
     """ Set physical properties of fluid. """
@@ -205,13 +200,9 @@ class FluidConstitution3D(FluidConstitution):
         # Strain and invariants
         D, D2, I1, I2, I3 = self._strain_values(grad_V_t)    # shape = [n_facets, 3, 3]
 
-        # Viscosity = mu * (T/T0)^(3/2) * (T0 + S) / (T + S)
-        mu = self.mu * (T / self.T_0) ** 1.5 * (self.T_0 + self.S_const) / (T + self.S_const)  # shape = [n_facets]
-        # Bulk viscosity: Proportional to T^2
-        mu_b = self.mu_b * T ** 2 / self.T_0 ** 2
-
-        a0 = (-mu_b * I1).view(-1, 1, 1)
-        a1 = (-2 * mu).view(-1, 1, 1)
+        a0, a1 = self._viscosity_coef(T, I1, I2)
+        a0 = a0.view(-1, 1, 1)
+        a1 = a1.view(-1, 1, 1)
         a2 = 0
 
         eye = torch.eye(3, device=self.device)
